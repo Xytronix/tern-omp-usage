@@ -5,9 +5,10 @@
 local SLOTS = 4
 local REFRESH_MS = 60000 -- age at which a shown pane's numbers are read again
 local SETTLE_MS = 10000 -- least age for a read an agent's state change asks for
-local TICK_MS = 5000 -- also how soon a grown neighbor in the bar is noticed
+local TICK_MS = 2000 -- also how soon a grown neighbor in the bar is noticed
 local BAR_LIMITS = 3
 local GAP = 14 -- px kept clear beside an entry
+local LEAST = 140 -- px, with both gaps, below which an entry says too little
 local STALE_MS = 1800000 -- omp serves its last report when a provider stops answering
 
 type Limit = {
@@ -34,13 +35,13 @@ type Usage = {
 	limits: { Limit },
 	accounts: { Account },
 }
-type Entry = { title: string, at: number, usage: Usage?, error: string? }
+type Entry = { title: string, at: number, usage: Usage?, error: string?, failures: number? }
 type Pane = { pane: number, title: string, cwd: string, program: string, model: any, host: any }
 type Column = { left: number, width: number } -- shares of the tab's width
 type Slot = { pane: Pane, focused: boolean }
 
 local entries: { [number]: Entry } = {}
-local slots: { Slot } = {}
+local slots: { [number]: Slot } = {}
 local tabs: { [string]: string } = {} -- the card tab each widget shows
 local running = false
 local placed = "" -- the installed placement sheet
@@ -48,7 +49,8 @@ local measuring = false
 -- On Windows `python3` is often only the Microsoft Store's placeholder.
 local PYTHONS = if tern.runtime.os == "windows" then { { "py", "-3" }, { "python" } } else { { "python3" } }
 local shown = "" -- the panes, titles and focus last drawn
-local free = { room = 0, left = 100, right = 200 } -- px: left of the bar, then its covered ends
+local bar_width = 0 -- px; 0 until measured
+local busy: { { number } } = {} -- px from the bar's left: where other widgets are
 local show_account: boolean = (function()
 	local ok, saved = pcall(tern.kv.get, "bar_account")
 	if ok and type(saved) == "table" and type(saved.show) == "boolean" then
@@ -56,6 +58,28 @@ local show_account: boolean = (function()
 	end
 	return true
 end)()
+
+-- Applies `colors` of config.json over the theme's own.
+local function paint()
+	local ok, config = pcall(function()
+		return tern.json.decode(tern.fs.read(tern.plugin.data .. "/config.json", 65536))
+	end)
+	local colors = if ok and type(config) == "table" and type(config.colors) == "table" then config.colors else {}
+	local vars = {}
+	for name, targets in { ok = { "ok" }, warn = { "warn", "warn-mark" }, error = { "bad" } } do
+		local color = colors[name]
+		-- Only what a color can hold, so a typo can't break out of the rule.
+		if type(color) == "string" and color:match("^[%w#%%%.,/ ()%-]+$") then
+			table.insert(vars, `--{targets[1]}-ink: {color};`)
+			for _, target in targets do
+				table.insert(vars, `--{target}: {color};`)
+			end
+		end
+	end
+	table.sort(vars)
+	local scope = '#widgetbar .wg[data-widget^="omp-usage/"], .wgc[data-widget^="omp-usage/"]'
+	tern.css("colors", if #vars > 0 then `{scope} \{ {table.concat(vars, " ")} }` else "")
+end
 
 local function entry_of(pane: Pane): Entry?
 	local entry = entries[pane.pane]
@@ -148,7 +172,7 @@ local function daemon_socket(): string?
 	return home and home .. "/.config/tern/daemon.sock"
 end
 
--- The widest stretch of the bar no other widget covers, as insets from its ends.
+-- Where the bar's other widgets are.
 local function measure(cx, done: () -> ())
 	local socket = daemon_socket()
 	if measuring or socket == nil then
@@ -175,56 +199,134 @@ local function measure(cx, done: () -> ())
 		if bar == nil then
 			return
 		end
-		table.sort(widgets, function(a, b)
-			return a[1] < b[1]
-		end)
-		local bar_end = bar[1] + bar[3]
-		table.insert(widgets, { bar_end, bar_end })
-		local from, best = bar[1], 0
 		for _, widget in widgets do
-			if widget[1] - from > best then
-				best = widget[1] - from
-				free = { room = bar[1], left = from - bar[1], right = bar_end - widget[1] }
-			end
-			from = math.max(from, widget[2])
+			widget[1] -= bar[1]
+			widget[2] -= bar[1]
 		end
+		bar_width, busy = bar[3], widgets
 		done()
 	end)
 	measuring = measuring and started
 end
 
--- Centers each entry under its pane, moved only as far as its column and the bar's
--- other widgets ask, then cut short. Panes above one another share their column.
-local function place(panes: { Pane }, columns: { [number]: Column })
-	local sharing, seen = {}, {}
-	local function key(pane: Pane): string
+-- Which panes the bar's widgets show, and where. Panes whose columns overlap split the
+-- bar above them evenly; where that leaves too little room beside other widgets, the
+-- last ones give way. The focused pane goes first, and to any free stretch if need be.
+local function place(panes: { Pane }, columns: { [number]: Column }, focus: number?, widgets: { number }): { [number]: Slot }
+	type Spot = { pane: Pane, column: Column, rank: number, order: number, left: number, share: number, low: number, high: number }
+	local spots: { Spot }, depth = {}, {}
+	for order, pane in panes do
 		local column = columns[pane.pane]
-		return string.format("%.4f %.4f", column.left, column.width)
+		local at = string.format("%.4f %.4f", column.left, column.width)
+		depth[at] = (depth[at] or 0) + 1
+		local rank = if pane.pane == focus then 0 else depth[at]
+		table.insert(spots, { pane = pane, column = column, rank = rank, order = order, left = 0, share = 0, low = 0, high = 0 })
 	end
-	for index = 1, math.min(#panes, SLOTS) do
-		local at = key(panes[index])
-		sharing[at] = (sharing[at] or 0) + 1
+	table.sort(spots, function(a, b)
+		return if a.rank ~= b.rank then a.rank < b.rank else a.order < b.order
+	end)
+	while #spots > #widgets do
+		table.remove(spots)
 	end
-	local rules = {}
-	for index = 1, math.min(#panes, SLOTS) do
-		local at, column = key(panes[index]), columns[panes[index].pane]
-		local share = column.width / sharing[at]
-		local left = column.left + share * (seen[at] or 0)
-		seen[at] = (seen[at] or 0) + 1
+	for priority, spot in spots do
+		spot.rank = priority
+	end
+
+	-- The widest free stretch between two points, in px of the bar.
+	local function widest(from: number, to: number, taken: { Spot }): (number, number)
+		local covered = table.clone(busy)
+		for _, spot in taken do
+			table.insert(covered, { spot.low, spot.high })
+		end
+		table.insert(covered, { to, to })
+		table.sort(covered, function(a, b)
+			return a[1] < b[1]
+		end)
+		local low, high = from, from
+		for _, span_px in covered do
+			local stop = math.min(span_px[1], to)
+			if stop - from > high - low then
+				low, high = from, stop
+			end
+			from = math.max(from, span_px[2])
+		end
+		return low, high
+	end
+
+	local lost: Spot? = nil
+	local settled = false
+	while not settled do
+		settled = true
+		table.sort(spots, function(a, b)
+			local x, y = a.column.left + a.column.width / 2, b.column.left + b.column.width / 2
+			return if math.abs(x - y) > 0.001 then x < y else a.order < b.order
+		end)
+		local groups = {}
+		for _, spot in spots do
+			local group = { left = spot.column.left, right = spot.column.left + spot.column.width, spots = { spot } }
+			for at = #groups, 1, -1 do
+				local other = groups[at]
+				if other.left < group.right - 0.001 and group.left < other.right - 0.001 then
+					group.left, group.right = math.min(group.left, other.left), math.max(group.right, other.right)
+					group.spots = table.move(group.spots, 1, #group.spots, #other.spots + 1, other.spots)
+					table.remove(groups, at)
+				end
+			end
+			table.insert(groups, group)
+		end
+		for _, group in groups do
+			local last, cramped = group.spots[1], false
+			for index, spot in group.spots do
+				spot.share = (group.right - group.left) / #group.spots
+				spot.left = group.left + spot.share * (index - 1)
+				spot.low, spot.high = widest(spot.left * bar_width, (spot.left + spot.share) * bar_width, {})
+				cramped = cramped or (bar_width > 0 and spot.high - spot.low < LEAST)
+				last = if spot.rank > last.rank then spot else last
+			end
+			if cramped then
+				table.remove(spots, table.find(spots, last) :: number)
+				lost = if last.pane.pane == focus then last else lost
+				settled = false
+				break
+			end
+		end
+	end
+	if lost then
+		lost.low, lost.high = widest(0, bar_width, spots)
+		while lost.high - lost.low < LEAST and #spots > 0 do
+			local last = 1
+			for index, spot in spots do
+				last = if spot.rank > spots[last].rank then index else last
+			end
+			table.remove(spots, last)
+			lost.low, lost.high = widest(0, bar_width, spots)
+		end
+		if lost.high - lost.low >= LEAST then
+			table.insert(spots, lost)
+		end
+	end
+
+	local rules, chosen = {}, {}
+	for index, spot in spots do
+		local widget = widgets[index]
+		chosen[widget] = { pane = spot.pane, focused = spot.pane.pane == focus }
 		-- Measured lengths are window px; the bar's own px are scaled by the font size.
 		local function px(length: number): string
-			return string.format("%.1fpx / var(--tn-zoom, 1)", length)
+			return string.format("(%.1fpx / var(--tn-zoom, 1))", length)
 		end
-		local function across(fraction: number): string
-			return string.format("(100vw - %s) * %.4f", px(free.room), fraction)
+		-- Shares of the bar follow a layout change at once; px only where a neighbor intrudes.
+		local center, width = spot.left + spot.share / 2, string.format("%.3f%% - %s", spot.share * 100, px(2 * GAP))
+		local shift = "-50%"
+		if spot == lost or spot.low > spot.left * bar_width + 1 or spot.high < (spot.left + spot.share) * bar_width - 1 then
+			local middle = center * bar_width
+			width = px(spot.high - spot.low - 2 * GAP)
+			shift = `max({px(spot.low + GAP - middle)}, min(-50%, {px(spot.high - GAP - middle)} - 100%))`
 		end
-		local low = `max({px(free.left + GAP)}, {across(left)} + {px(GAP)})`
-		local high = `min({across(1)} - {px(free.right + GAP)}, {across(left + share)} - {px(GAP)})`
 		table.insert(
 			rules,
-			`#widgetbar .wg[data-widget="omp-usage/{widget_id(index)}"] \{ position: absolute; top: 2.5px; left: 0; `
-				.. `max-width: max(0px, calc({high} - {low})); overflow: hidden; `
-				.. `transform: translateX(max({low}, min({across(left + share / 2)} - 50%, {high} - 100%))); }`
+			`#widgetbar .wg[data-widget="omp-usage/{widget_id(widget)}"] \{ position: absolute; top: 2.5px; `
+				.. string.format("left: %.3f%%; ", center * 100)
+				.. `max-width: max(0px, calc({width})); overflow: hidden; transform: translateX(calc({shift})); }`
 		)
 	end
 	local sheet = table.concat(rules, "\n")
@@ -232,25 +334,43 @@ local function place(panes: { Pane }, columns: { [number]: Column })
 		placed = sheet
 		tern.css("place", sheet)
 	end
+	return chosen
+end
+
+-- The numbers of this plugin's widgets that are in the bar.
+local function placed_widgets(cx): { number }
+	local there, widgets = {}, {}
+	for _, widget in cx.settings:get("widgets") do
+		there[widget.id] = true
+	end
+	for index = 1, SLOTS do
+		if there["omp-usage/" .. widget_id(index)] then
+			table.insert(widgets, index)
+		end
+	end
+	return widgets
 end
 
 local function arrange(cx, panes: { Pane }, columns: { [number]: Column }, focus: number?)
-	slots = {}
-	local parts = {}
-	for _, pane in panes do
-		table.insert(slots, { pane = pane, focused = pane.pane == focus })
-		table.insert(parts, `{pane.pane} {pane.title} {pane.pane == focus}`)
+	local widgets = placed_widgets(cx)
+	local function draw()
+		slots = place(panes, columns, focus, widgets)
+		local parts = {}
+		for index = 1, SLOTS do
+			local slot = slots[index]
+			table.insert(parts, if slot then `{slot.pane.pane} {slot.pane.title} {slot.focused}` else "")
+		end
+		-- A redraw closes an open card, so only a changed tab asks for one.
+		local now_shown = table.concat(parts, "\n")
+		if now_shown ~= shown then
+			shown = now_shown
+			tern.chrome.refresh()
+		end
 	end
-	place(panes, columns)
-	-- A redraw closes an open card, so only a changed tab asks for one.
-	local now_shown = table.concat(parts, "\n")
-	if now_shown ~= shown then
-		shown = now_shown
-		tern.chrome.refresh()
+	draw()
+	if #widgets > 0 then
+		measure(cx, draw)
 	end
-	measure(cx, function()
-		place(panes, columns)
-	end)
 end
 
 local function poll(cx, max_age: number)
@@ -259,7 +379,11 @@ local function poll(cx, max_age: number)
 	local due = false
 	for _, pane in panes do
 		local entry = entry_of(pane)
-		local age_limit = if entry and entry.usage == nil then math.min(max_age, SETTLE_MS) else max_age
+		-- A pane without numbers is tried again after 10, 20, then 40 s, then at the usual pace.
+		local age_limit = max_age
+		if entry and entry.usage == nil then
+			age_limit = math.min(max_age, SETTLE_MS * 2 ^ ((entry.failures or 1) - 1))
+		end
 		due = due or entry == nil or tern.now() - entry.at >= age_limit
 	end
 	if running or not due then
@@ -288,6 +412,7 @@ local function poll(cx, max_age: number)
 				at = tern.now(),
 				usage = if problem then last and last.usage else usage,
 				error = problem,
+				failures = if problem then (last and last.failures or 0) + 1 else nil,
 			}
 		end
 		tern.chrome.refresh()
@@ -308,7 +433,13 @@ local function poll(cx, max_age: number)
 	if not started then
 		running = false
 		for _, pane in panes do
-			entries[pane.pane] = { title = pane.title, at = tern.now(), error = "can't run Python 3: " .. tostring(why) }
+			local last = entry_of(pane)
+			entries[pane.pane] = {
+				title = pane.title,
+				at = tern.now(),
+				error = "can't run Python 3: " .. tostring(why),
+				failures = (last and last.failures or 0) + 1,
+			}
 		end
 		tern.chrome.refresh()
 	end
@@ -551,6 +682,27 @@ for index = 1, SLOTS do
 	})
 end
 
+tern.command({
+	id = "add",
+	title = "Add agent usage to the widget bar",
+	icon = "gauge",
+	run = function(cx)
+		local widgets, there = {}, {}
+		for _, widget in cx.settings:get("widgets") do
+			table.insert(widgets, widget)
+			there[widget.id] = true
+		end
+		for index = 1, SLOTS do
+			local id = "omp-usage/" .. widget_id(index)
+			if not there[id] then
+				table.insert(widgets, { id = id, style = "ring" })
+			end
+		end
+		cx.settings:set("widgets", widgets)
+		soon(REFRESH_MS)
+	end,
+})
+
 tern.on("widget_action", function(ev, cx)
 	if ev.row == "tab" then
 		tabs[ev.widget] = ev.act
@@ -562,6 +714,7 @@ tern.on("widget_action", function(ev, cx)
 		tern.chrome.refresh()
 		return true
 	elseif ev.row == "read" then
+		paint()
 		poll(cx, 0)
 		tern.chrome.refresh()
 		return true
@@ -582,4 +735,5 @@ tern.on("pane_closed", function(ev)
 	soon(REFRESH_MS)
 end)
 
+paint()
 tern.timer(500, tick)

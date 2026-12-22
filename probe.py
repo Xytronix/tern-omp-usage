@@ -140,8 +140,10 @@ def read_sessions(panes):
         paths = [path for cwd, path in titled if same_folder(cwd, pane["cwd"])]
         if not paths and pane["title"] != UNTITLED:
             paths = [path for _, path in titled]
-        if not paths and pane["cwd"]:
-            paths = [path for _, cwd, path in index if same_folder(cwd, pane["cwd"])]
+        if not paths and prog == "omp" and pane["cwd"]:
+            # A title not saved yet. Among several sessions any pick could be another account's.
+            here = [path for _, cwd, path in index if same_folder(cwd, pane["cwd"])]
+            paths = here if len(here) == 1 else []
         session = read_session(paths[:SAME_TITLE_READ], pane["model"], prog)
         if session:
             found[str(pane["pane"])] = session
