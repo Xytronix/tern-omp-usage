@@ -343,6 +343,11 @@ def account_name(report):
 
 def usage_of(session, reports, served):
     provider, model = session["provider"], session["model"]
+    # The pane's provider first; others only if they report something to show.
+    listed = sorted(
+        (r for r in reports if r["provider"] == provider or r["limits"] or resets_of(r)),
+        key=lambda r: (r["provider"] != provider, r["provider"]),
+    )
     reports = [r for r in reports if r["provider"] == provider]
     credential, inferred = session["credentialId"], False
     if session.get("recorded"):
@@ -362,13 +367,14 @@ def usage_of(session, reports, served):
         "limits": [],
         "accounts": [
             {
+                "provider": r["provider"],
                 "name": account_name(r),
                 "current": r is report,
                 "limits": limits_for(r, model),
-                "credential": f"{provider}/{r['metadata'].get('credentialId')}",
+                "credential": f"{r['provider']}/{r['metadata'].get('credentialId')}",
                 "resets": resets_of(r),
             }
-            for r in reports
+            for r in listed
         ],
     }
     if report:

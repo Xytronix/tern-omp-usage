@@ -27,17 +27,28 @@ For remote panes, install the plugin where your Tern window is. Each remote host
 
 Each entry sits under its pane and keeps clear of your other widgets. Panes above one another share the space. When there isn't room for every pane, the focused one is kept.
 
-The ring is the limit that will stop you first: one that is used up, else the one that runs out soonest before its reset, else the fullest. The text names it first, then the next one.
+The ring is the limit that will stop you first: one that is used up, else the one that runs out soonest before its reset, else the fullest. The text names it first, then the next one. When the first is used up, the text says when it is back, as in `5h back in 1h 59m`; when it won't last, when it runs out.
 
 Hover an entry for its card:
 
 | Tab | Shows |
 | --- | --- |
 | **Session** | The pane's model and account, its limits with pace and reset times, and each of the account's saved resets with its expiry |
-| **Accounts** | Every account of the pane's provider, with its limits, when a used-up one is back, and the saved resets you can use now |
+| **Accounts** | Every account of a provider, with the limit that stops it first, when that resets, and the saved resets you can use now. **‹** and **›** go through your other providers, without switching the pane's model |
 | **Settings** | What the bar and the card show, for every pane |
 
-In **Settings**, **Only 5h** or **Only 7d** shows a single window in the bar; a pane without that window stays on **Auto**. You can also show the account name in the bar, hide saved resets, and always show the limits of model families the pane isn't using, such as Fable on an Opus pane. Those otherwise appear from 80%.
+**Settings** has a switch for each of these:
+
+| Setting | Choices |
+| --- | --- |
+| Limits in the bar | **Auto**, **Only 5h** or **Only 7d**. A pane without that window stays on **Auto**. |
+| Account | The account name in the bar. Hidden by default. |
+| Time left | When a limit is back or runs out, in the bar. Shown by default. |
+| Details | **All** (default), or **Compact**: one line per limit with its pace and time left, and no plan, host, clock times or update row. |
+| Accounts | In **Accounts**, the first limit with the time left (default), or the percentages of all limits. |
+| Saved resets | Shown by default. |
+| Other models' limits | Limits of model families the pane isn't using, such as Fable on an Opus pane: from 80% (default) or always. |
+| Reset expires | One reminder a day before a saved reset expires, on by default. It works while an agent pane is shown. |
 
 Saved resets come in kinds, each with its own expiry. A **Full reset** clears the 5-hour, weekly and Fable limits; a **Fable reset** only the 5-hour and Fable ones. Claude unlocks some only after another is used: **Session** lists those as locked, and **Accounts** counts them, as in `Full reset (+3 Fable)`.
 

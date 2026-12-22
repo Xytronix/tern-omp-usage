@@ -10,6 +10,7 @@ local LEAST = 230 -- px, with both gaps, below which an entry says too little
 local STALE_MS = 1800000 -- omp serves its last report when a provider stops answering
 local RESET_SOON_MS = 3 * 86400000 -- a usable reset that expires this soon stands out
 local CONFIRM_MS = 15000 -- how long "Use" waits for its second click
+local REMIND_MS = 86400000 -- a usable reset that expires this soon gets one reminder
 
 type Limit = {
 	label: string,
@@ -29,6 +30,7 @@ type Reset = {
 	count: number,
 }
 type Account = {
+	provider: string,
 	name: string,
 	current: boolean,
 	limits: { Limit },
@@ -46,7 +48,7 @@ type Usage = {
 	fetchedAt: number?,
 	limits: { Limit },
 	otherLimits: { Limit }?, -- of model families the pane doesn't use
-	accounts: { Account },
+	accounts: { Account }, -- of every provider, the pane's own first
 }
 type Entry = { key: string, at: number, usage: Usage?, error: string?, failures: number? }
 type Pane = {
@@ -65,6 +67,7 @@ type Slot = { pane: Pane, focused: boolean }
 local entries: { [number]: Entry } = {}
 local slots: { [number]: Slot } = {}
 local tabs: { [string]: string } = {} -- the card tab each widget shows
+local browsed: { [string]: string } = {} -- the provider each widget's Accounts tab shows, if not the pane's
 local running = false
 local placed = "" -- the installed placement sheet
 local measuring = false
@@ -75,16 +78,35 @@ local PYTHONS = if tern.runtime.os == "windows" then { { "py", "-3" }, { "python
 local shown = "" -- the panes, their sessions and focus last drawn
 local bar_width = 0 -- px; 0 until measured
 local busy: { { number } } = {} -- px from the bar's left: where other widgets are
+-- An on/off choice made in the card's Settings tab.
+type Toggle = {
+	id: string, -- its row and its key in tern.kv
+	field: string,
+	value: boolean,
+	label: string,
+	on: { string }, -- the text when on, and the button that turns it on
+	off: { string },
+}
 local function choice(key: string, field: string): any
 	local ok, saved = pcall(tern.kv.get, key)
 	return if ok and type(saved) == "table" then saved[field] else nil
 end
 
 -- Chosen in the hover card.
-local show_account = choice("bar_account", "show") == true
 local only: string? = choice("bar_limit", "only") -- "5h" or "7d"; nil shows the tightest first
-local show_resets = choice("card_resets", "show") ~= false
-local all_models = choice("card_models", "all") == true
+local function toggle(id: string, field: string, default: boolean, label: string, on: { string }, off: { string }): Toggle
+	local saved = choice(id, field)
+	return { id = id, field = field, value = if type(saved) == "boolean" then saved else default, label = label, on = on, off = off }
+end
+local SHOW, HIDE = { "Shown", "Show" }, { "Hidden", "Hide" }
+local show_account = toggle("bar_account", "show", false, "Account", SHOW, HIDE)
+local bar_time = toggle("bar_time", "show", true, "Time left", SHOW, HIDE)
+local show_resets = toggle("card_resets", "show", true, "Saved resets", SHOW, HIDE)
+local all_models = toggle("card_models", "all", false, "Other models' limits", { "Always", "Always" }, { "From 80%", "From 80%" })
+local account_time = toggle("card_accounts", "time", true, "Accounts", { "Time left", "Time left" }, { "All limits", "All limits" })
+local reminder = toggle("reset_reminder", "on", true, "Reset expires", { "On", "Turn on" }, { "Off", "Turn off" })
+local details = toggle("card_details", "all", true, "Details", { "All", "All" }, { "Compact", "Compact" })
+local TOGGLES = { show_account, bar_time, details, show_resets, all_models, account_time, reminder }
 
 local function read_config(): { [string]: any }
 	local ok, config = pcall(function()
@@ -642,7 +664,7 @@ local function reset_rows(card, account: Account, index: number, brief: boolean)
 	elseif mine and mine.stage == "failed" then
 		table.insert(card, { label = "Reset not confirmed", text = (mine.message or ""):sub(1, 200), tone = "error" })
 	end
-	if not show_resets then
+	if not show_resets.value then
 		return
 	end
 	local locked = {}
@@ -686,20 +708,38 @@ local function reset_rows(card, account: Account, index: number, brief: boolean)
 	end
 end
 
+-- A limit on one line, for the compact card.
+local function limit_row(limit: Limit): any
+	local glyph, words, tone = pace(limit)
+	local left = reset_line(limit)
+	return {
+		label = `{limit.short} {percent(limit.used)}{glyph}`,
+		text = if limit.used == 0 or glyph == "" then left else `{words}, {left}`,
+		tone = tone,
+		meter = limit.used,
+	}
+end
+
 local function session_rows(card, slot: Slot, usage: Usage)
 	local account = usage.account
-	table.insert(card, { label = "Model", text = usage.model })
-	table.insert(card, {
-		label = "Account",
-		text = if account then (if usage.inferred then "≈ " else "") .. account else "not identified",
-	})
-	if usage.plan then
-		table.insert(card, { label = "Plan", text = usage.plan })
-	end
-	if slot.pane.host ~= "" then
-		table.insert(card, { label = "Host", text = slot.pane.host.name })
+	local who = if account then (if usage.inferred then "≈ " else "") .. account else "not identified"
+	if details.value then
+		table.insert(card, { label = "Model", text = usage.model })
+		table.insert(card, { label = "Account", text = who })
+		if usage.plan then
+			table.insert(card, { label = "Plan", text = usage.plan })
+		end
+		if slot.pane.host ~= "" then
+			table.insert(card, { label = "Host", text = slot.pane.host.name })
+		end
+	else
+		table.insert(card, { label = usage.model, text = who })
 	end
 	for _, limit in usage.limits do
+		if not details.value then
+			table.insert(card, limit_row(limit))
+			continue
+		end
 		local glyph, words, tone = pace(limit)
 		table.insert(card, { heading = true, text = limit.label, label = percent(limit.used) })
 		table.insert(card, {
@@ -715,21 +755,39 @@ local function session_rows(card, slot: Slot, usage: Usage)
 		table.insert(card, { heading = true, text = "Limits", label = usage.note or "none reported" })
 	end
 	for _, limit in usage.otherLimits or {} do
-		if all_models or limit.used >= 0.8 then
+		if all_models.value or limit.used >= 0.8 then
 			local left = reset_line(limit)
-			table.insert(card, { heading = true, text = limit.label, label = percent(limit.used) })
-			table.insert(card, { label = "Other model", text = left, tone = "muted" })
+			if details.value then
+				table.insert(card, { heading = true, text = limit.label, label = percent(limit.used) })
+				table.insert(card, { label = "Other model", text = left, tone = "muted" })
+			else
+				table.insert(card, { label = `{limit.short} {percent(limit.used)}`, text = left, tone = "muted" })
+			end
 		end
 	end
 	for index, other in usage.accounts do
 		if other.current then
-			reset_rows(card, other, index, false)
+			reset_rows(card, other, index, not details.value)
 		end
 	end
 end
 
-local function account_rows(card, usage: Usage)
-	local accounts = sorted(usage.accounts, function(a, b)
+-- The accounts of one provider, and a row to go to the next one.
+local function account_rows(card, usage: Usage, id: string)
+	local providers: { string }, at = {}, 1
+	for _, account in usage.accounts do
+		if account.provider ~= providers[#providers] then
+			table.insert(providers, account.provider)
+			at = if account.provider == browsed[id] then #providers else at
+		end
+	end
+	local accounts = {}
+	for _, account in usage.accounts do
+		if account.provider == providers[at] then
+			table.insert(accounts, account)
+		end
+	end
+	table.sort(accounts, function(a, b)
 		return fullest(a.limits) < fullest(b.limits)
 	end)
 	for index, account in accounts do
@@ -740,17 +798,42 @@ local function account_rows(card, usage: Usage)
 		local used = fullest(account.limits)
 		local text = if #parts > 0 then table.concat(parts, " · ") else "no limits"
 		local worst = sorted(account.limits, tighter)[1]
-		if worst and (worst.exhausted or worst.used >= 1) and worst.resetsAt then
-			text = `{worst.short} used up · back in {span(worst.resetsAt - os.time() * 1000)}`
+		if worst and worst.resetsAt then
+			local left = span(worst.resetsAt - os.time() * 1000)
+			if worst.exhausted or worst.used >= 1 then
+				text = `{worst.short} used up · back in {left}`
+			elseif account_time.value then
+				text = `{worst.short} {percent(worst.used)} · resets in {left}`
+			end
 		end
 		table.insert(card, {
 			label = (if account.current then "● " else "") .. short_name(account.name),
 			text = text,
-			meter = used,
+			meter = if not details.value then nil elseif account_time.value and worst then worst.used else used,
 			tone = if used >= 1 then "error" elseif used >= 0.9 then "warn" else nil,
 		})
 		reset_rows(card, account, index, true)
 	end
+	if #providers > 1 then
+		local previous, following = providers[(at - 2) % #providers + 1], providers[at % #providers + 1]
+		table.insert(card, {
+			id = "provider",
+			label = "Provider",
+			text = `{providers[at]} ({at}/{#providers})`,
+			-- The sign keeps the two ids apart when there are only two providers.
+			actions = { { id = "<" .. previous, label = "‹" }, { id = ">" .. following, label = "›" } },
+		})
+	end
+end
+
+local function toggle_row(card, item: Toggle)
+	table.insert(card, {
+		id = item.id,
+		label = item.label,
+		text = if item.value then item.on[1] else item.off[1],
+		tone = "muted",
+		actions = { { id = "toggle", label = if item.value then item.off[2] else item.on[2] } },
+	})
 end
 
 local function settings_rows(card)
@@ -764,28 +847,27 @@ local function settings_rows(card)
 			{ id = "7d", label = "Only 7d", selected = only == "7d" },
 		},
 	})
-	table.insert(card, {
-		id = "bar_account",
-		label = "Account",
-		text = if show_account then "Shown" else "Hidden",
-		tone = "muted",
-		actions = { { id = "toggle", label = if show_account then "Hide" else "Show" } },
-	})
+	toggle_row(card, show_account)
+	toggle_row(card, bar_time)
 	table.insert(card, { heading = true, text = "In this card" })
-	table.insert(card, {
-		id = "card_resets",
-		label = "Saved resets",
-		text = if show_resets then "Shown" else "Hidden",
-		tone = "muted",
-		actions = { { id = "toggle", label = if show_resets then "Hide" else "Show" } },
-	})
-	table.insert(card, {
-		id = "card_models",
-		label = "Other models' limits",
-		text = if all_models then "Always" else "From 80%",
-		tone = "muted",
-		actions = { { id = "toggle", label = if all_models then "From 80%" else "Always" } },
-	})
+	toggle_row(card, details)
+	toggle_row(card, account_time)
+	toggle_row(card, show_resets)
+	toggle_row(card, all_models)
+	table.insert(card, { heading = true, text = "Remind me a day before" })
+	toggle_row(card, reminder)
+end
+
+-- A limit in the bar. With `timed`, when a used-up one is back or a fast one runs out.
+local function bar_text(limit: Limit, timed: boolean): string
+	local left = if limit.resetsAt then limit.resetsAt - os.time() * 1000 else 0
+	local text = `{limit.short} {percent(limit.used)}{(pace(limit))}`
+	if timed and (limit.exhausted or limit.used >= 1) and left > 0 then
+		return `{limit.short} back in {span(left)}`
+	elseif timed and limit.used > 0 and limit.lasts == false and limit.etaSeconds then
+		return `{text} empty in {span(limit.etaSeconds * 1000)}`
+	end
+	return text
 end
 
 local function render(id: string, slot: Slot?)
@@ -802,14 +884,14 @@ local function render(id: string, slot: Slot?)
 	end
 
 	local parts, limits = { (usage.model:gsub("^claude%-", "")) }, bar_limits(usage.limits)
-	if show_account and usage.account then
+	if show_account.value and usage.account then
 		table.insert(parts, (if usage.inferred then "≈" else "") .. short_name(usage.account))
 	end
 	if usage.note then
 		table.insert(parts, "no limits")
 	end
-	for _, limit in limits do
-		table.insert(parts, `{limit.short} {percent(limit.used)}{(pace(limit))}`)
+	for index, limit in limits do
+		table.insert(parts, bar_text(limit, index == 1 and bar_time.value))
 	end
 	local age = if usage.fetchedAt then os.time() * 1000 - usage.fetchedAt else 0
 	local stale = age > STALE_MS
@@ -829,26 +911,26 @@ local function render(id: string, slot: Slot?)
 	local tab = tabs[id] or "session"
 	local pages = { { id = "session", label = "Session", selected = tab == "session" } }
 	if #usage.accounts > 1 then
-		table.insert(pages, { id = "accounts", label = `Accounts ({#usage.accounts})`, selected = tab == "accounts" })
+		table.insert(pages, { id = "accounts", label = "Accounts", selected = tab == "accounts" })
 	elseif tab == "accounts" then
 		tab, pages[1].selected = "session", true
 	end
 	table.insert(pages, { id = "settings", label = "Settings", selected = tab == "settings" })
 	if tab == "settings" then
 		settings_rows(card)
+	elseif tab == "accounts" then
+		account_rows(card, usage, id)
 	else
-		if tab == "accounts" then
-			account_rows(card, usage)
-		else
-			session_rows(card, slot, usage)
+		session_rows(card, slot, usage)
+		if details.value or stale then
+			table.insert(card, {
+				id = "read",
+				label = "Updated",
+				text = if usage.fetchedAt then span(age) .. " ago" else "–",
+				tone = if stale then "warn" else "muted",
+				actions = { { id = "refresh", label = if running then "Reading…" else "Refresh" } },
+			})
 		end
-		table.insert(card, {
-			id = "read",
-			label = "Updated",
-			text = if usage.fetchedAt then span(age) .. " ago" else "–",
-			tone = if stale then "warn" else "muted",
-			actions = { { id = "refresh", label = if running then "Reading…" else "Refresh" } },
-		})
 	end
 	if entry.error then
 		table.insert(card, { label = "Last read failed", text = entry.error:sub(1, 200), tone = "error" })
@@ -877,6 +959,45 @@ for index = 1, SLOTS do
 	})
 end
 
+-- One reminder per usable saved reset, of any provider.
+local function remind(cx)
+	tern.timer(REFRESH_MS, remind)
+	if not reminder.value then
+		return
+	end
+	local now = os.time() * 1000
+	local reminded, due, first = {}, {}, math.huge
+	for target, expires in choice("reminded", "resets") or {} do
+		if expires > now then
+			reminded[target] = expires
+		end
+	end
+	for _, entry in entries do
+		-- Panes out of sight keep old numbers; a reset listed there may be used by now.
+		if entry.usage and entry.error == nil and tern.now() - entry.at < 2 * REFRESH_MS then
+			for _, account in entry.usage.accounts do
+				for _, reset in account.resets do
+					local expires = reset.expiresAt
+					if reset.usable and expires and expires > now and expires - now <= REMIND_MS and not reminded[reset.target] then
+						reminded[reset.target] = expires
+						first = math.min(first, expires)
+						table.insert(due, `{short_name(account.name)} ({reset_name(reset)})`)
+					end
+				end
+			end
+		end
+	end
+	if #due == 0 then
+		return
+	end
+	pcall(tern.kv.set, "reminded", { resets = reminded })
+	local title = `{if #due == 1 then "A saved reset expires" else `{#due} saved resets expire`} in {span(first - now)}`
+	local body = table.concat(due, ", ")
+	if not cx:notify({ title = title, body = body, id = "resets" }) then
+		cx:toast("warning", title, body)
+	end
+end
+
 tern.command({
 	id = "add",
 	title = "Add agent usage to the widget bar",
@@ -899,6 +1020,19 @@ tern.command({
 })
 
 tern.on("widget_action", function(ev, cx)
+	for _, item in TOGGLES do
+		if ev.row == item.id then
+			item.value = not item.value
+			pcall(tern.kv.set, item.id, { [item.field] = item.value })
+			tern.chrome.refresh()
+			return true
+		end
+	end
+	if ev.row == "provider" then
+		browsed[ev.widget] = ev.act:sub(2)
+		tern.chrome.refresh()
+		return true
+	end
 	if ev.row == "tab" then
 		tabs[ev.widget] = ev.act
 		tern.chrome.refresh()
@@ -906,21 +1040,6 @@ tern.on("widget_action", function(ev, cx)
 	elseif ev.row == "bar_limit" then
 		only = if ev.act == "auto" then nil else ev.act
 		pcall(tern.kv.set, "bar_limit", { only = only })
-		tern.chrome.refresh()
-		return true
-	elseif ev.row == "bar_account" then
-		show_account = not show_account
-		pcall(tern.kv.set, "bar_account", { show = show_account })
-		tern.chrome.refresh()
-		return true
-	elseif ev.row == "card_resets" then
-		show_resets = not show_resets
-		pcall(tern.kv.set, "card_resets", { show = show_resets })
-		tern.chrome.refresh()
-		return true
-	elseif ev.row == "card_models" then
-		all_models = not all_models
-		pcall(tern.kv.set, "card_models", { all = all_models })
 		tern.chrome.refresh()
 		return true
 	elseif ev.row == "spend" then
@@ -968,3 +1087,4 @@ end)
 
 paint()
 tern.timer(500, tick)
+tern.timer(REFRESH_MS, remind)
