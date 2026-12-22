@@ -1,14 +1,13 @@
--- Widgets `omp-usage/usage`, `usage-2` … `usage-4`: one per agent pane (omp, claude,
+-- Widgets `omp-usage/usage`, `usage-2` …: one per agent pane (omp, claude,
 -- codex, copilot, agy) of the shown tab, each centered in the bar under its composer.
 -- probe.py does the lookup; this half decides when to run it and draws it.
 
-local SLOTS = 4
 local REFRESH_MS = 60000 -- age at which a shown pane's numbers are read again
 local SETTLE_MS = 10000 -- least age for a read an agent's state change asks for
 local TICK_MS = 2000 -- also how soon a grown neighbor in the bar is noticed
 local BAR_LIMITS = 3
 local GAP = 14 -- px kept clear beside an entry
-local LEAST = 140 -- px, with both gaps, below which an entry says too little
+local LEAST = 230 -- px, with both gaps, below which an entry says too little
 local STALE_MS = 1800000 -- omp serves its last report when a provider stops answering
 
 type Limit = {
@@ -59,12 +58,24 @@ local show_account: boolean = (function()
 	return true
 end)()
 
--- Applies `colors` of config.json over the theme's own.
-local function paint()
+local function read_config(): { [string]: any }
 	local ok, config = pcall(function()
 		return tern.json.decode(tern.fs.read(tern.plugin.data .. "/config.json", 65536))
 	end)
-	local colors = if ok and type(config) == "table" and type(config.colors) == "table" then config.colors else {}
+	return if ok and type(config) == "table" then config else {}
+end
+
+-- How many widgets there are. Tern takes them only while the plugin loads.
+local SLOTS: number = (function()
+	local wanted = read_config().max_entries
+	-- NaN fails the comparison.
+	return if type(wanted) == "number" and wanted == wanted then math.clamp(math.floor(wanted), 1, 18) else 8
+end)()
+
+-- Applies `colors` of config.json over the theme's own.
+local function paint()
+	local config = read_config()
+	local colors = if type(config.colors) == "table" then config.colors else {}
 	local vars = {}
 	for name, targets in { ok = { "ok" }, warn = { "warn", "warn-mark" }, error = { "bad" } } do
 		local color = colors[name]

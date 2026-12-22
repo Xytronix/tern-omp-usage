@@ -1,30 +1,6 @@
 # Agent usage for Tern
 
-A [Tern](https://github.com/stencil-hq/tern) plugin that shows which account each agent pane uses, how much of its limits is spent, and whether it will last until the reset. Each entry sits in the widget bar under its pane.
-
-## Install
-
-1. Install [omp](https://github.com/can1357/oh-my-pi) and sign in to the accounts you want limits for.
-2. Install Python 3 if you don't have it: `python3 --version`, or `py -3 --version` on Windows, shows it. On Windows get it from [python.org](https://www.python.org/downloads/) or with `winget install Python.Python.3.12`. The plugin needs no Python packages.
-3. On the computer whose Tern window you look at, not on a remote host, run:
-
-   ```sh
-   tern plugin install github.com/Xytronix/tern-omp-usage
-   ```
-
-4. Open the palette and run **Add agent usage to the widget bar**.
-
-That adds four widgets, one per agent pane; unused ones stay empty. To place them by hand instead, run **Edit widgets…** and drag **Agent usage** and **Agent usage 2** to **4** from the Plugins section at the bottom. With fewer of them in the bar, the focused pane is shown first.
-
-Each entry sits under its pane and keeps clear of your other widgets. Panes above one another share the space. When there isn't room for every pane, the focused one is kept.
-
-To update, run the install command again with `--force`.
-
-For remote panes, each host also needs `python3` and ssh access without a password prompt.
-
-### Why Python?
-
-A small script, `probe.py`, matches each pane to its session or login and asks omp for the limits. Tern plugins can't read just the end of a large session file or tell which file is newest, and for a remote pane the same script runs on that host over ssh, with nothing to install there. It uses only Python's standard library.
+A [Tern](https://github.com/stencil-hq/tern) plugin that shows which account each agent pane uses, how much of its limits is spent, and whether it will last until the reset. Works with omp, Claude Code, Codex, Copilot and Antigravity.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/dark.png">
@@ -33,29 +9,25 @@ A small script, `probe.py`, matches each pane to its session or login and asks o
 
 The accounts and numbers in the picture are made up.
 
-It covers omp, Claude Code, Codex, Copilot and Antigravity panes, up to four in the shown tab.
+## Install
 
-## Settings
+You need [omp](https://github.com/can1357/oh-my-pi), signed in to your accounts, and Python 3.
 
-Settings are optional. To change one, or when omp runs on another machine, create `config.json` in the plugin's data folder, `plugin-data/omp-usage` in Tern's state folder (on macOS `~/Library/Application Support/Tern/plugin-data/omp-usage`, on Windows `%LOCALAPPDATA%\Tern\plugin-data\omp-usage`):
-
-```json
-{
-  "usage_host": "build-box",
-  "ssh_hosts": { "Studio": "studio-ssh" },
-  "gateway_prefix": "my-gateway/",
-  "colors": { "ok": "#2e9e6b", "warn": "#d98200", "error": "#d64545" }
-}
+```sh
+tern plugin install github.com/Xytronix/tern-omp-usage
 ```
 
-| Key | Meaning |
-| --- | --- |
-| `usage_host` | ssh name of the host whose omp reports the limits. Empty: this machine. |
-| `ssh_hosts` | ssh names of Tern hosts, by their name or address in Tern. By default the Tern name in lowercase is used. |
-| `gateway_prefix` | Only if your omp sessions go through a gateway to the usage host's `omp auth-gateway`: what the gateway puts before `provider/model`. |
-| `colors` | Your own colors, each optional, as CSS colors. The theme's colors are used for the rest. Press **Refresh** in the hover card after a change. |
+Then open the palette and run **Add agent usage to the widget bar**.
 
-## Colors
+To update, run the install command again with `--force`. Coming from 0.8.0 or older, run the palette command once more too.
+
+For remote panes, install the plugin where your Tern window is. Each remote host needs Python 3 and ssh access without a password prompt.
+
+## In the bar
+
+Each entry sits under its pane and keeps clear of your other widgets. Panes above one another share the space. When there isn't room for every pane, the focused one is kept.
+
+Hover an entry for all limits, reset times and accounts.
 
 | Color | In the bar | In the hover card |
 | --- | --- | --- |
@@ -66,6 +38,36 @@ Settings are optional. To change one, or when omp runs on another machine, creat
 
 The worst limit colors the whole entry in the bar.
 
+## Settings
+
+All optional, in `config.json` in the plugin's data folder:
+
+| System | Folder |
+| --- | --- |
+| Linux | `~/.local/state/tern/plugin-data/omp-usage` |
+| macOS | `~/Library/Application Support/Tern/plugin-data/omp-usage` |
+| Windows | `%LOCALAPPDATA%\Tern\plugin-data\omp-usage` |
+
+```json
+{
+  "max_entries": 8,
+  "colors": { "ok": "#2e9e6b", "warn": "#d98200", "error": "#d64545" },
+  "usage_host": "build-box",
+  "ssh_hosts": { "Studio": "studio-ssh" },
+  "gateway_prefix": "my-gateway/"
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `max_entries` | The most agent panes shown at once, 1 to 18. Default 8. After raising it, run the palette command again. |
+| `colors` | Your own CSS colors. Any you leave out follow the theme. |
+| `usage_host` | ssh name of the host whose omp reports the limits. Empty: this machine. |
+| `ssh_hosts` | ssh names of Tern hosts, by their name or address in Tern. By default the Tern name in lowercase is used. |
+| `gateway_prefix` | Only if your omp sessions go through a gateway to the usage host's `omp auth-gateway`: what the gateway puts before `provider/model`. |
+
+Apply a change with `tern plugin reload omp-usage`.
+
 ## What it reads
 
 - `omp usage --json` on the usage host
@@ -73,7 +75,7 @@ The worst limit colors the whole entry in the bar.
 - With `gateway_prefix` set, the usage host's omp logs in `~/.omp/logs`
 - The account name in the login files of Claude Code (`~/.claude.json`), Codex (`~/.codex/auth.json`), Copilot (`~/.copilot/config.json`) and Antigravity (`~/.gemini/antigravity-cli/antigravity-oauth-token`), for panes running them. Some of these files also hold login tokens. The plugin does not use, store or send the tokens.
 
-For a remote pane, it runs its script on that pane's host over ssh. Account names, models and request times go over ssh between your own machines and nowhere else.
+A small Python script, `probe.py`, does the reading, because Tern plugins can't read just the end of a large session file. It uses only the standard library. For a remote pane it runs on that pane's host over ssh. Account names, models and request times go over ssh between your own machines and nowhere else.
 
 The hover card shows full account names, usually email addresses. Keep that in mind when sharing your screen.
 
