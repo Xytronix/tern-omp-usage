@@ -49,6 +49,13 @@ local measuring = false
 local PYTHONS = if tern.runtime.os == "windows" then { { "py", "-3" }, { "python" } } else { { "python3" } }
 local shown = "" -- the panes, titles and focus last drawn
 local free = { room = 0, left = 100, right = 200 } -- px: left of the bar, then its covered ends
+local show_account: boolean = (function()
+	local ok, saved = pcall(tern.kv.get, "bar_account")
+	if ok and type(saved) == "table" and type(saved.show) == "boolean" then
+		return saved.show
+	end
+	return true
+end)()
 
 local function entry_of(pane: Pane): Entry?
 	local entry = entries[pane.pane]
@@ -252,7 +259,8 @@ local function poll(cx, max_age: number)
 	local due = false
 	for _, pane in panes do
 		local entry = entry_of(pane)
-		due = due or entry == nil or tern.now() - entry.at >= max_age
+		local age_limit = if entry and entry.usage == nil then math.min(max_age, SETTLE_MS) else max_age
+		due = due or entry == nil or tern.now() - entry.at >= age_limit
 	end
 	if running or not due then
 		return
@@ -464,7 +472,7 @@ local function render(id: string, slot: Slot?)
 	end
 
 	local parts = { (usage.model:gsub("^claude%-", "")) }
-	if usage.account then
+	if show_account and usage.account then
 		table.insert(parts, (if usage.inferred then "≈" else "") .. short_name(usage.account))
 	end
 	if usage.note then
@@ -505,6 +513,13 @@ local function render(id: string, slot: Slot?)
 		session_rows(card, slot, usage)
 	end
 	table.insert(card, {
+		id = "bar_account",
+		label = "Account in bar",
+		text = if show_account then "Shown" else "Hidden",
+		tone = "muted",
+		actions = { { id = "toggle", label = if show_account then "Hide" else "Show" } },
+	})
+	table.insert(card, {
 		id = "read",
 		label = "Updated",
 		text = if usage.fetchedAt then span(age) .. " ago" else "–",
@@ -539,6 +554,11 @@ end
 tern.on("widget_action", function(ev, cx)
 	if ev.row == "tab" then
 		tabs[ev.widget] = ev.act
+		tern.chrome.refresh()
+		return true
+	elseif ev.row == "bar_account" then
+		show_account = not show_account
+		pcall(tern.kv.set, "bar_account", { show = show_account })
 		tern.chrome.refresh()
 		return true
 	elseif ev.row == "read" then

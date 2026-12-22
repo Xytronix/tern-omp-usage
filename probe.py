@@ -100,25 +100,39 @@ CLIS = {
 }
 
 
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
 def same_folder(a, b):
     """Whether two paths name one folder; Windows mixes slashes and case."""
-    return os.path.normcase(a or "") == os.path.normcase(b or "")
+    def norm(p):
+        p = os.path.expanduser(p or "")
+        if os.name == "nt" and p.startswith("\\\\?\\"):
+            p = p[4:]
+        return os.path.normcase(os.path.normpath(p)) if p else ""
+    return norm(a) == norm(b)
+
+
+def program_name(program):
+    """Base executable name without a Windows extension, lowercased."""
+    return os.path.splitext(os.path.basename(program or ""))[0].lower()
 
 
 def read_sessions(panes):
     """What each pane that ran on this machine is using, by pane id."""
-    index = list(session_index()) if any(p["program"] not in CLIS for p in panes) else []
+    index = list(session_index()) if any(program_name(p["program"]) not in CLIS for p in panes) else []
     found = {}
     for pane in panes:
-        if pane["program"] in CLIS:
-            provider, login = CLIS[pane["program"]]
-            model = pane["model"] or pane["program"]
+        prog = program_name(pane["program"])
+        if prog in CLIS:
+            provider, login = CLIS[prog]
+            model = pane["model"] or prog
             found[str(pane["pane"])] = {
                 "provider": provider,
-                "model": pane["program"] if model.startswith("Default") else model,
+                "model": prog if model.startswith("Default") else model,
                 "gateway": False,
                 "credentialId": None,
-                "cli": pane["program"],
+                "cli": prog,
                 "login": login(),
             }
             continue
@@ -126,38 +140,54 @@ def read_sessions(panes):
         paths = [path for cwd, path in titled if same_folder(cwd, pane["cwd"])]
         if not paths and pane["title"] != UNTITLED:
             paths = [path for _, path in titled]
-        session = read_session(paths[:SAME_TITLE_READ], pane["model"])
+        if not paths and pane["cwd"]:
+            paths = [path for _, cwd, path in index if same_folder(cwd, pane["cwd"])]
+        session = read_session(paths[:SAME_TITLE_READ], pane["model"], prog)
         if session:
             found[str(pane["pane"])] = session
     return found
 
 
-def read_session(paths, shown):
+def read_session(paths, shown, program=""):
     """The newest session in `paths` that used the model Tern shows for the pane.
 
     `shown` is `provider/model`, maybe with a note after a space. It decides over
     the files: untitled sessions in one folder are otherwise indistinguishable.
     """
-    if shown and "/" not in shown.split(" ")[0]:
+    is_omp = program == "omp"
+    has_slash = bool(shown) and "/" in shown.split(" ")[0]
+    if shown and not has_slash and not is_omp:
         return None  # another agent, not an omp session
-    current = shown.split(" ")[0].split("/", 1) if shown else None
+    current = shown.split(" ")[0].split("/", 1) if has_slash else None
     replies, source = [], None
     for path in paths:
-        replies = [
+        all_replies = [
             row["message"]
             for row in tail_json(path, b'"assistant"')
             if row.get("type") == "message" and row["message"].get("role") == "assistant"
         ]
-        if replies and not current:
-            current = [replies[-1]["provider"], replies[-1]["model"]]
-        replies = [m for m in replies if [m["provider"], m["model"]] == current]
-        if replies:
+        if all_replies and not current:
+            current = [all_replies[-1]["provider"], all_replies[-1]["model"]]
+        matched = [m for m in all_replies if [m["provider"], m["model"]] == current] if current else []
+        if matched:
+            replies = matched
             source = path
             break
     if not current:
+        for path in paths:
+            changes = [
+                row.get("model")
+                for row in tail_json(path, b'"model_change"')
+                if row.get("type") == "model_change" and isinstance(row.get("model"), str) and "/" in row["model"]
+            ]
+            if changes:
+                current = changes[-1].split("/", 1)
+                source = path
+                break
+    if not current:
         return None
     provider, model = current
-    recorded = recorded_credential(source, current, replies[-1]["timestamp"]) if source else None
+    recorded = recorded_credential(source, current, replies[-1]["timestamp"]) if (source and replies) else None
     prefix = CONFIG["gateway_prefix"]
     gateway = bool(prefix) and model.startswith(prefix)
     if gateway:
@@ -322,6 +352,7 @@ def omp_path():
     places += [os.path.expanduser(p) for p in ("~/.local/bin", "~/.bun/bin", "/opt/homebrew/bin", "/usr/local/bin")]
     if "LOCALAPPDATA" in os.environ:
         places.append(os.path.join(os.environ["LOCALAPPDATA"], "omp"))
+        places.append(os.path.join(os.environ["LOCALAPPDATA"], "Tern", "omp", "bin"))
     return shutil.which("omp", path=os.pathsep.join(places)) or sys.exit("omp is not installed on the usage host")
 
 
@@ -331,7 +362,7 @@ def usage(request):
     sessions.update(read_sessions(request["panes"]))
     if not sessions:
         return {}
-    run = subprocess.run([omp_path(), "usage", "--json"], capture_output=True, text=True, timeout=40)
+    run = subprocess.run([omp_path(), "usage", "--json"], capture_output=True, text=True, timeout=40, creationflags=NO_WINDOW)
     if run.returncode:
         sys.exit("omp usage: " + run.stderr.strip()[-150:])
     reports = json.loads(run.stdout)["reports"]
@@ -349,7 +380,7 @@ def ssh(host, verb, request):
         code = f"PAYLOAD = {payload!r}\n{source.read()}"
     run = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, "python3", "-", verb],
-        input=code.encode(), capture_output=True,
+        input=code.encode(), capture_output=True, creationflags=NO_WINDOW,
     )
     if run.returncode:
         raise RuntimeError(f"{host}: {run.stderr.decode(errors='replace').strip()[-150:]}")
