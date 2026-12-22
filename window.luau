@@ -493,7 +493,7 @@ end
 for index = 1, SLOTS do
 	local id = widget_id(index)
 	tern.chrome.widget(id, {
-		name = if index == 1 then "OMP usage" else `OMP usage {index}`,
+		name = if index == 1 then "Agent usage" else `Agent usage {index}`,
 		description = `Account, limits and pace of agent pane {index} in the shown tab, centered under it`,
 		icon = "gauge",
 		styles = { "ring", "text", "bar" },

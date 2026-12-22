@@ -1,6 +1,6 @@
 schema = 1
 id = "omp-usage"
-name = "OMP usage"
-version = "0.6.0"
+name = "Agent usage"
+version = "0.6.1"
 description = "Limits, pace and account behind every agent pane (omp, claude, codex, copilot, agy) in the shown tab, local or remote, read from omp."
 window = "window.luau"

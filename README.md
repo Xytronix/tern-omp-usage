@@ -1,4 +1,4 @@
-# OMP usage for Tern
+# Agent usage for Tern
 
 A [Tern](https://github.com/stencil-hq/tern) plugin that shows which account each agent pane uses, how much of its limits is spent, and whether it will last until the reset. Each entry sits in the widget bar under its pane.
 
@@ -23,7 +23,7 @@ It covers omp, Claude Code, Codex, Copilot and Antigravity panes, up to four in 
 tern plugin install github.com/Xytronix/tern-omp-usage
 ```
 
-Then run **Edit widgets…** from the palette and add **OMP usage**. Add **OMP usage 2** to **4** for tabs with several agent panes.
+Then run **Edit widgets…** from the palette and add **Agent usage**. Add **Agent usage 2** to **4** for tabs with several agent panes.
 
 ## Settings
 
