@@ -136,7 +136,7 @@ def read_session(paths, shown):
     if shown and "/" not in shown.split(" ")[0]:
         return None  # another agent, not an omp session
     current = shown.split(" ")[0].split("/", 1) if shown else None
-    replies = []
+    replies, source = [], None
     for path in paths:
         replies = [
             row["message"]
@@ -147,10 +147,12 @@ def read_session(paths, shown):
             current = [replies[-1]["provider"], replies[-1]["model"]]
         replies = [m for m in replies if [m["provider"], m["model"]] == current]
         if replies:
+            source = path
             break
     if not current:
         return None
     provider, model = current
+    recorded = recorded_credential(source, current, replies[-1]["timestamp"]) if source else None
     prefix = CONFIG["gateway_prefix"]
     gateway = bool(prefix) and model.startswith(prefix)
     if gateway:
@@ -160,8 +162,22 @@ def read_session(paths, shown):
         "model": model,
         "gateway": gateway,
         "credentialId": replies[-1].get("credentialId") if replies else None,
+        "recorded": recorded,
         "requests": [m["timestamp"] for m in replies[-REQUESTS_MATCHED:]],
     }
+
+
+def recorded_credential(path, current, started):
+    """The credential omp-extension.ts saved for the reply started at `started` (ms).
+
+    None without the extension or the gateway's header; an older record says
+    nothing about this reply.
+    """
+    for row in tail_json(path, b'"tern-omp-usage.credential"'):
+        data = row.get("data") or {}
+        if row.get("type") == "custom" and [data.get("provider"), data.get("model")] == current and data["at"] >= started:
+            return data["credentialId"]
+    return None
 
 
 def gateway_requests():
@@ -260,7 +276,9 @@ def usage_of(session, reports, served):
     provider, model = session["provider"], session["model"]
     reports = [r for r in reports if r["provider"] == provider]
     credential, inferred = session["credentialId"], False
-    if session["gateway"]:
+    if session.get("recorded"):
+        credential = session["recorded"]
+    elif session["gateway"]:
         credential, inferred = infer_credential(session, served), True
     if "cli" in session:
         login = (session["login"] or "").lower()
@@ -310,7 +328,7 @@ def usage(request):
     if run.returncode:
         sys.exit("omp usage: " + run.stderr.strip()[-150:])
     reports = json.loads(run.stdout)["reports"]
-    served = gateway_requests() if any(s["gateway"] for s in sessions.values()) else []
+    served = gateway_requests() if any(s["gateway"] and not s.get("recorded") for s in sessions.values()) else []
     return {pane: usage_of(session, reports, served) for pane, session in sessions.items()}
 
 

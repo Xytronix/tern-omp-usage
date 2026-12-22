@@ -60,6 +60,16 @@ An account marked `≈` is inferred. A gateway can hide which account served a r
 
 An omp pane on a different host than the usage host shows no account when that provider has several accounts, unless its sessions go through the gateway set in `gateway_prefix`: account ids from one omp mean nothing to another.
 
+### Exact accounts through a gateway (optional)
+
+If your gateway's responses carry an `x-omp-credential-id` header, a small omp extension can record it, and the plugin then shows that account without `≈`. On every machine where you run omp through the gateway:
+
+```sh
+omp plugin install github:Xytronix/tern-omp-usage
+```
+
+The header is proposed for `omp auth-gateway` in [can1357/oh-my-pi#23871](https://github.com/can1357/oh-my-pi/pull/23871) and is not in an omp release yet. Any proxy in between has to pass it on. For each reply that has the header, the extension saves the provider, model, account id and time in the omp session. Without the header it saves nothing, and the plugin compares request times as before.
+
 ## Pace
 
 omp versions whose usage report includes pace have it shown as reported. For others, the plugin works it out from the share used, the window's length and its reset time. It then shows no pace for monthly windows, in the first 5% of a window, or when omp gives no length or reset time.
