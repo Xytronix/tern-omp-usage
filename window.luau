@@ -5,10 +5,11 @@
 local REFRESH_MS = 60000 -- age at which a shown pane's numbers are read again
 local SETTLE_MS = 10000 -- least age for a read an agent's state change asks for
 local TICK_MS = 2000 -- also how soon a grown neighbor in the bar is noticed
-local BAR_LIMITS = 3
 local GAP = 14 -- px kept clear beside an entry
 local LEAST = 230 -- px, with both gaps, below which an entry says too little
 local STALE_MS = 1800000 -- omp serves its last report when a provider stops answering
+local RESET_SOON_MS = 3 * 86400000 -- a usable reset that expires this soon stands out
+local CONFIRM_MS = 15000 -- how long "Use" waits for its second click
 
 type Limit = {
 	label: string,
@@ -20,7 +21,20 @@ type Limit = {
 	lasts: boolean?,
 	etaSeconds: number?,
 }
-type Account = { name: string, current: boolean, limits: { Limit } }
+type Reset = {
+	target: string, -- as `omp usage reset` takes it
+	kind: string, -- "Full", "Fable" …; "" if the provider doesn't say
+	usable: boolean, -- Claude unlocks some only once another is used
+	expiresAt: number?,
+	count: number,
+}
+type Account = {
+	name: string,
+	current: boolean,
+	limits: { Limit },
+	credential: string, -- `provider/credential id` on the usage host
+	resets: { Reset }, -- usable ones first
+}
 type Usage = {
 	error: string?,
 	provider: string,
@@ -30,12 +44,21 @@ type Usage = {
 	note: string?, -- why there are no limits
 	inferred: boolean?,
 	fetchedAt: number?,
-	resets: number?,
 	limits: { Limit },
+	otherLimits: { Limit }?, -- of model families the pane doesn't use
 	accounts: { Account },
 }
-type Entry = { title: string, at: number, usage: Usage?, error: string?, failures: number? }
-type Pane = { pane: number, title: string, cwd: string, program: string, model: any, host: any }
+type Entry = { key: string, at: number, usage: Usage?, error: string?, failures: number? }
+type Pane = {
+	pane: number,
+	key: string, -- what its numbers belong to: the session and its model
+	title: string,
+	cwd: string,
+	program: string,
+	model: any,
+	host: any,
+	session: string?, -- omp's session file on the pane's host
+}
 type Column = { left: number, width: number } -- shares of the tab's width
 type Slot = { pane: Pane, focused: boolean }
 
@@ -45,18 +68,23 @@ local tabs: { [string]: string } = {} -- the card tab each widget shows
 local running = false
 local placed = "" -- the installed placement sheet
 local measuring = false
+-- The saved reset last chosen in a card.
+local spending: { target: string, stage: "confirm" | "running" | "done" | "failed", message: string? }? = nil
 -- On Windows `python3` is often only the Microsoft Store's placeholder.
 local PYTHONS = if tern.runtime.os == "windows" then { { "py", "-3" }, { "python" } } else { { "python3" } }
-local shown = "" -- the panes, titles and focus last drawn
+local shown = "" -- the panes, their sessions and focus last drawn
 local bar_width = 0 -- px; 0 until measured
 local busy: { { number } } = {} -- px from the bar's left: where other widgets are
-local show_account: boolean = (function()
-	local ok, saved = pcall(tern.kv.get, "bar_account")
-	if ok and type(saved) == "table" and type(saved.show) == "boolean" then
-		return saved.show
-	end
-	return true
-end)()
+local function choice(key: string, field: string): any
+	local ok, saved = pcall(tern.kv.get, key)
+	return if ok and type(saved) == "table" then saved[field] else nil
+end
+
+-- Chosen in the hover card.
+local show_account = choice("bar_account", "show") == true
+local only: string? = choice("bar_limit", "only") -- "5h" or "7d"; nil shows the tightest first
+local show_resets = choice("card_resets", "show") ~= false
+local all_models = choice("card_models", "all") == true
 
 local function read_config(): { [string]: any }
 	local ok, config = pcall(function()
@@ -94,7 +122,7 @@ end
 
 local function entry_of(pane: Pane): Entry?
 	local entry = entries[pane.pane]
-	return if entry and entry.title == pane.title then entry else nil
+	return if entry and entry.key == pane.key then entry else nil
 end
 
 local function widget_id(index: number): string
@@ -149,13 +177,18 @@ local function shown_panes(cx): ({ Pane }, { [number]: Column }, number?)
 	for _, id in ids do
 		local info = agents[id] and cx.session:pane(id)
 		if info then
+			local model, session = agents[id].model, agents[id].omp_session_file
+			-- omp's model may be followed by a note that changes on its own.
+			local model_id = if model then model:match("^%S+/%S+") or model else ""
 			table.insert(panes, {
 				pane = id,
+				key = `{session or info.title}\n{model_id}`,
 				title = info.title,
 				cwd = info.cwd or "",
 				program = info.program,
-				model = agents[id].model or tern.json.null,
+				model = model or tern.json.null,
 				host = hosts[id] or "",
+				session = session,
 			})
 		end
 	end
@@ -369,7 +402,7 @@ local function arrange(cx, panes: { Pane }, columns: { [number]: Column }, focus
 		local parts = {}
 		for index = 1, SLOTS do
 			local slot = slots[index]
-			table.insert(parts, if slot then `{slot.pane.pane} {slot.pane.title} {slot.focused}` else "")
+			table.insert(parts, if slot then `{slot.pane.pane} {slot.pane.key} {slot.focused}` else "")
 		end
 		-- A redraw closes an open card, so only a changed tab asks for one.
 		local now_shown = table.concat(parts, "\n")
@@ -382,6 +415,23 @@ local function arrange(cx, panes: { Pane }, columns: { [number]: Column }, focus
 	if #widgets > 0 then
 		measure(cx, draw)
 	end
+end
+
+-- Runs a verb of probe.py; false and the reason if Python can't be started.
+local function run_probe(verb: string, input: any, timeout_ms: number, finished: (any, any) -> ()): (boolean, any)
+	-- Without UTF-8 mode, Python on Windows reads pipes in the system's code page.
+	local opts = { stdin = tern.json.encode(input), timeout_ms = timeout_ms, env = { PYTHONUTF8 = "1" } }
+	local started, why = false, nil
+	for _, python in PYTHONS do
+		local argv = table.clone(python)
+		table.insert(argv, tern.plugin.dir .. "/probe.py")
+		table.insert(argv, verb)
+		started, why = pcall(tern.process.run, argv, opts, finished)
+		if started then
+			break
+		end
+	end
+	return started, why
 end
 
 local function poll(cx, max_age: number)
@@ -402,8 +452,6 @@ local function poll(cx, max_age: number)
 	end
 
 	running = true
-	-- Without UTF-8 mode, Python on Windows reads pipes in the system's code page.
-	local opts = { stdin = tern.json.encode(panes), timeout_ms = 60000, env = { PYTHONUTF8 = "1" } }
 	local function finished(result, cx2)
 		running = false
 		local ok, usages = pcall(tern.json.decode, result.stdout)
@@ -419,7 +467,7 @@ local function poll(cx, max_age: number)
 			-- A failed read keeps the last numbers of the same session.
 			local last = entry_of(pane)
 			entries[pane.pane] = {
-				title = pane.title,
+				key = pane.key,
 				at = tern.now(),
 				usage = if problem then last and last.usage else usage,
 				error = problem,
@@ -431,22 +479,13 @@ local function poll(cx, max_age: number)
 			poll(cx2, REFRESH_MS) -- the shown panes may have changed meanwhile
 		end
 	end
-	local started, why = false, nil
-	for _, python in PYTHONS do
-		local argv = table.clone(python)
-		table.insert(argv, tern.plugin.dir .. "/probe.py")
-		table.insert(argv, "show")
-		started, why = pcall(tern.process.run, argv, opts, finished)
-		if started then
-			break
-		end
-	end
+	local started, why = run_probe("show", panes, 60000, finished)
 	if not started then
 		running = false
 		for _, pane in panes do
 			local last = entry_of(pane)
 			entries[pane.pane] = {
-				title = pane.title,
+				key = pane.key,
 				at = tern.now(),
 				error = "can't run Python 3: " .. tostring(why),
 				failures = (last and last.failures or 0) + 1,
@@ -454,6 +493,38 @@ local function poll(cx, max_age: number)
 		end
 		tern.chrome.refresh()
 	end
+end
+
+local function spend_reset(target: string)
+	spending = { target = target, stage = "running" }
+	local started, why = run_probe("spend", target, 90000, function(result, cx)
+		if result.timed_out then
+			spending = { target = target, stage = "failed", message = "No answer. Check `omp usage reset` before trying again." }
+		elseif result.status ~= 0 then
+			spending = { target = target, stage = "failed", message = result.stderr:sub(-200) }
+		else
+			local done = { target = target, stage = "done" }
+			spending = done
+			tern.timer(REFRESH_MS, function()
+				if spending == done then
+					spending = nil
+					tern.chrome.refresh()
+				end
+			end)
+		end
+		-- Every pane of the account has new numbers.
+		for _, entry in entries do
+			entry.at = -math.huge
+		end
+		tern.chrome.refresh()
+		if cx then
+			poll(cx, REFRESH_MS)
+		end
+	end)
+	if not started then
+		spending = { target = target, stage = "failed", message = "can't run Python 3: " .. tostring(why) }
+	end
+	tern.chrome.refresh()
 end
 
 local function soon(max_age: number)
@@ -531,21 +602,88 @@ local function sorted<T>(list: { T }, before: (T, T) -> boolean): { T }
 	return copy
 end
 
--- The limits the bar has room for: the fullest ones, in their own order.
-local function bar_limits(limits: { Limit }): { Limit }
-	if #limits <= BAR_LIMITS then
-		return limits
+-- Whether `a` stops the session before `b` does: a used-up limit first, then the one
+-- that runs out soonest before its reset, then the fullest.
+local function tighter(a: Limit, b: Limit): boolean
+	local a_out, b_out = a.exhausted or a.used >= 1, b.exhausted or b.used >= 1
+	if a_out ~= b_out then
+		return a_out
+	elseif a_out then
+		return (a.resetsAt or math.huge) > (b.resetsAt or math.huge) -- it blocks longest
 	end
-	local ranked = sorted(limits, function(a, b)
-		return a.used > b.used
-	end)
-	local kept = {}
-	for _, limit in limits do
-		if (table.find(ranked, limit) :: number) <= BAR_LIMITS then
-			table.insert(kept, limit)
+	local a_eta = if a.lasts == false then a.etaSeconds or math.huge else math.huge
+	local b_eta = if b.lasts == false then b.etaSeconds or math.huge else math.huge
+	return if a_eta ~= b_eta then a_eta < b_eta else a.used > b.used
+end
+
+-- The limits the bar shows; the ring draws the first.
+local function bar_limits(limits: { Limit }): { Limit }
+	local ranked = sorted(limits, tighter)
+	for _, limit in ranked do
+		-- A model family's own limit reads "opus 7d".
+		if only and limit.short:match("%S+$") == only then
+			return { limit }
 		end
 	end
-	return kept
+	return { ranked[1], ranked[2] }
+end
+
+local function reset_name(reset: Reset): string
+	local name = if reset.kind == "" then "Reset" else reset.kind .. " reset"
+	return if reset.count > 1 then `{name} ×{reset.count}` else name
+end
+
+-- An account's saved resets, the confirmation, or how using one went. `brief` only
+-- counts the locked ones behind the first usable one.
+local function reset_rows(card, account: Account, index: number, brief: boolean)
+	local mine = if spending and spending.target:sub(1, #account.credential + 1) == account.credential .. ":" then spending else nil
+	if mine and mine.stage == "done" then
+		table.insert(card, { label = "Reset used", text = "limits cleared", tone = "ok" })
+	elseif mine and mine.stage == "failed" then
+		table.insert(card, { label = "Reset not confirmed", text = (mine.message or ""):sub(1, 200), tone = "error" })
+	end
+	if not show_resets then
+		return
+	end
+	local locked = {}
+	if brief and account.resets[1] and account.resets[1].usable then
+		for _, reset in account.resets do
+			if not reset.usable then
+				table.insert(locked, `+{reset.count} {if reset.kind == "" then "more" else reset.kind}`)
+			end
+		end
+	end
+	for at, reset in account.resets do
+		local stage = if mine and mine.target == reset.target then mine.stage else nil
+		-- A used one stays listed until the next read.
+		if stage == "done" or (#locked > 0 and not reset.usable) then
+			continue
+		end
+		local left = if reset.expiresAt then reset.expiresAt - os.time() * 1000 else nil
+		local row: any = {
+			label = reset_name(reset),
+			text = if left then span(left) .. " left" else "no expiry",
+			tone = if left and left < RESET_SOON_MS then "warn" else "accent",
+		}
+		if at == 1 and #locked > 0 then
+			row.label ..= ` ({table.concat(locked, ", ")})`
+		end
+		if stage == "confirm" then
+			row.id, row.tone = "spend", "warn"
+			row.label = `{if reset.kind == "" then "Reset" else reset.kind}: {short_name(account.name)}?`
+			row.text = "no undo"
+			-- Cancel comes last: it lands where the first click was.
+			row.actions = { { id = "yes", label = "Use" }, { id = "no", label = "Cancel" } }
+		elseif stage == "running" then
+			row.text, row.tone = "using it…", "muted"
+		elseif not reset.usable then
+			row.text, row.tone = "locked · " .. row.text, "muted"
+		elseif #reset.target <= 64 then -- what an action's id holds
+			row.id = `reset_{index}_{at}`
+			row.actions = { { id = reset.target, label = "Use" } }
+		end
+		table.insert(card, row)
+	end
 end
 
 local function session_rows(card, slot: Slot, usage: Usage)
@@ -576,8 +714,17 @@ local function session_rows(card, slot: Slot, usage: Usage)
 	if #usage.limits == 0 then
 		table.insert(card, { heading = true, text = "Limits", label = usage.note or "none reported" })
 	end
-	if usage.resets and usage.resets > 0 then
-		table.insert(card, { label = "Saved resets", text = `{usage.resets} usable now`, tone = "accent" })
+	for _, limit in usage.otherLimits or {} do
+		if all_models or limit.used >= 0.8 then
+			local left = reset_line(limit)
+			table.insert(card, { heading = true, text = limit.label, label = percent(limit.used) })
+			table.insert(card, { label = "Other model", text = left, tone = "muted" })
+		end
+	end
+	for index, other in usage.accounts do
+		if other.current then
+			reset_rows(card, other, index, false)
+		end
 	end
 end
 
@@ -585,19 +732,60 @@ local function account_rows(card, usage: Usage)
 	local accounts = sorted(usage.accounts, function(a, b)
 		return fullest(a.limits) < fullest(b.limits)
 	end)
-	for _, account in accounts do
+	for index, account in accounts do
 		local parts = {}
 		for _, limit in account.limits do
 			table.insert(parts, `{limit.short} {percent(limit.used)}`)
 		end
 		local used = fullest(account.limits)
+		local text = if #parts > 0 then table.concat(parts, " · ") else "no limits"
+		local worst = sorted(account.limits, tighter)[1]
+		if worst and (worst.exhausted or worst.used >= 1) and worst.resetsAt then
+			text = `{worst.short} used up · back in {span(worst.resetsAt - os.time() * 1000)}`
+		end
 		table.insert(card, {
 			label = (if account.current then "● " else "") .. short_name(account.name),
-			text = if #parts > 0 then table.concat(parts, " · ") else "no limits",
+			text = text,
 			meter = used,
 			tone = if used >= 1 then "error" elseif used >= 0.9 then "warn" else nil,
 		})
+		reset_rows(card, account, index, true)
 	end
+end
+
+local function settings_rows(card)
+	table.insert(card, { heading = true, text = "In the bar" })
+	table.insert(card, {
+		id = "bar_limit",
+		tabs = true,
+		actions = {
+			{ id = "auto", label = "Auto", selected = only == nil },
+			{ id = "5h", label = "Only 5h", selected = only == "5h" },
+			{ id = "7d", label = "Only 7d", selected = only == "7d" },
+		},
+	})
+	table.insert(card, {
+		id = "bar_account",
+		label = "Account",
+		text = if show_account then "Shown" else "Hidden",
+		tone = "muted",
+		actions = { { id = "toggle", label = if show_account then "Hide" else "Show" } },
+	})
+	table.insert(card, { heading = true, text = "In this card" })
+	table.insert(card, {
+		id = "card_resets",
+		label = "Saved resets",
+		text = if show_resets then "Shown" else "Hidden",
+		tone = "muted",
+		actions = { { id = "toggle", label = if show_resets then "Hide" else "Show" } },
+	})
+	table.insert(card, {
+		id = "card_models",
+		label = "Other models' limits",
+		text = if all_models then "Always" else "From 80%",
+		tone = "muted",
+		actions = { { id = "toggle", label = if all_models then "From 80%" else "Always" } },
+	})
 end
 
 local function render(id: string, slot: Slot?)
@@ -613,14 +801,14 @@ local function render(id: string, slot: Slot?)
 		return { text = "usage unavailable", icon = "warn", tone = "muted", title = entry.error }
 	end
 
-	local parts = { (usage.model:gsub("^claude%-", "")) }
+	local parts, limits = { (usage.model:gsub("^claude%-", "")) }, bar_limits(usage.limits)
 	if show_account and usage.account then
 		table.insert(parts, (if usage.inferred then "≈" else "") .. short_name(usage.account))
 	end
 	if usage.note then
 		table.insert(parts, "no limits")
 	end
-	for _, limit in bar_limits(usage.limits) do
+	for _, limit in limits do
 		table.insert(parts, `{limit.short} {percent(limit.used)}{(pace(limit))}`)
 	end
 	local age = if usage.fetchedAt then os.time() * 1000 - usage.fetchedAt else 0
@@ -639,42 +827,38 @@ local function render(id: string, slot: Slot?)
 
 	local card = {}
 	local tab = tabs[id] or "session"
+	local pages = { { id = "session", label = "Session", selected = tab == "session" } }
 	if #usage.accounts > 1 then
+		table.insert(pages, { id = "accounts", label = `Accounts ({#usage.accounts})`, selected = tab == "accounts" })
+	elseif tab == "accounts" then
+		tab, pages[1].selected = "session", true
+	end
+	table.insert(pages, { id = "settings", label = "Settings", selected = tab == "settings" })
+	if tab == "settings" then
+		settings_rows(card)
+	else
+		if tab == "accounts" then
+			account_rows(card, usage)
+		else
+			session_rows(card, slot, usage)
+		end
 		table.insert(card, {
-			id = "tab",
-			tabs = true,
-			actions = {
-				{ id = "session", label = "This session", selected = tab == "session" },
-				{ id = "accounts", label = `All accounts ({#usage.accounts})`, selected = tab == "accounts" },
-			},
+			id = "read",
+			label = "Updated",
+			text = if usage.fetchedAt then span(age) .. " ago" else "–",
+			tone = if stale then "warn" else "muted",
+			actions = { { id = "refresh", label = if running then "Reading…" else "Refresh" } },
 		})
 	end
-	if tab == "accounts" and #usage.accounts > 1 then
-		account_rows(card, usage)
-	else
-		session_rows(card, slot, usage)
-	end
-	table.insert(card, {
-		id = "bar_account",
-		label = "Account in bar",
-		text = if show_account then "Shown" else "Hidden",
-		tone = "muted",
-		actions = { { id = "toggle", label = if show_account then "Hide" else "Show" } },
-	})
-	table.insert(card, {
-		id = "read",
-		label = "Updated",
-		text = if usage.fetchedAt then span(age) .. " ago" else "–",
-		tone = if stale then "warn" else "muted",
-		actions = { { id = "refresh", label = if running then "Reading…" else "Refresh" } },
-	})
 	if entry.error then
 		table.insert(card, { label = "Last read failed", text = entry.error:sub(1, 200), tone = "error" })
 	end
+	-- Last, so the tabs stay under the pointer: the card grows upwards from the bar.
+	table.insert(card, { id = "tab", tabs = true, actions = pages })
 	return {
 		text = table.concat(parts, " · "),
 		icon = "provider:" .. usage.provider,
-		value = fullest(usage.limits),
+		value = if limits[1] then limits[1].used else 0,
 		tone = tone,
 		card = card,
 	}
@@ -719,10 +903,46 @@ tern.on("widget_action", function(ev, cx)
 		tabs[ev.widget] = ev.act
 		tern.chrome.refresh()
 		return true
+	elseif ev.row == "bar_limit" then
+		only = if ev.act == "auto" then nil else ev.act
+		pcall(tern.kv.set, "bar_limit", { only = only })
+		tern.chrome.refresh()
+		return true
 	elseif ev.row == "bar_account" then
 		show_account = not show_account
 		pcall(tern.kv.set, "bar_account", { show = show_account })
 		tern.chrome.refresh()
+		return true
+	elseif ev.row == "card_resets" then
+		show_resets = not show_resets
+		pcall(tern.kv.set, "card_resets", { show = show_resets })
+		tern.chrome.refresh()
+		return true
+	elseif ev.row == "card_models" then
+		all_models = not all_models
+		pcall(tern.kv.set, "card_models", { all = all_models })
+		tern.chrome.refresh()
+		return true
+	elseif ev.row == "spend" then
+		if ev.act == "yes" and spending and spending.stage == "confirm" then
+			spend_reset(spending.target)
+		else
+			spending = nil
+			tern.chrome.refresh()
+		end
+		return true
+	elseif ev.row:match("^reset_") then
+		if spending == nil or spending.stage ~= "running" then
+			local chosen = { target = ev.act, stage = "confirm" }
+			spending = chosen
+			tern.timer(CONFIRM_MS, function()
+				if spending == chosen then
+					spending = nil
+					tern.chrome.refresh()
+				end
+			end)
+			tern.chrome.refresh()
+		end
 		return true
 	elseif ev.row == "read" then
 		paint()

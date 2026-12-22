@@ -1,6 +1,6 @@
 {
   "name": "tern-omp-usage",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Optional omp extension for the Agent usage Tern plugin: records which account a gateway used",
   "license": "MIT",
   "type": "module",

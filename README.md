@@ -4,7 +4,7 @@ A [Tern](https://github.com/stencil-hq/tern) plugin that shows which account eac
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/dark.png">
-  <img alt="Two agent panes with a usage entry under each, and the hover card of the first one" src="images/light.png">
+  <img alt="The hover card's Session tab with limits, pace and saved resets, and its Accounts tab with every account" src="images/light.png">
 </picture>
 
 The accounts and numbers in the picture are made up.
@@ -27,12 +27,26 @@ For remote panes, install the plugin where your Tern window is. Each remote host
 
 Each entry sits under its pane and keeps clear of your other widgets. Panes above one another share the space. When there isn't room for every pane, the focused one is kept.
 
-Hover an entry for all limits, reset times and accounts.
+The ring is the limit that will stop you first: one that is used up, else the one that runs out soonest before its reset, else the fullest. The text names it first, then the next one.
+
+Hover an entry for its card:
+
+| Tab | Shows |
+| --- | --- |
+| **Session** | The pane's model and account, its limits with pace and reset times, and each of the account's saved resets with its expiry |
+| **Accounts** | Every account of the pane's provider, with its limits, when a used-up one is back, and the saved resets you can use now |
+| **Settings** | What the bar and the card show, for every pane |
+
+In **Settings**, **Only 5h** or **Only 7d** shows a single window in the bar; a pane without that window stays on **Auto**. You can also show the account name in the bar, hide saved resets, and always show the limits of model families the pane isn't using, such as Fable on an Opus pane. Those otherwise appear from 80%.
+
+Saved resets come in kinds, each with its own expiry. A **Full reset** clears the 5-hour, weekly and Fable limits; a **Fable reset** only the 5-hour and Fable ones. Claude unlocks some only after another is used: **Session** lists those as locked, and **Accounts** counts them, as in `Full reset (+3 Fable)`.
+
+**Use** spends a saved reset with `omp usage reset`, on any account in the list. It asks once more and names the reset and the account, because a spent reset can't be taken back. Nothing is ever spent without both clicks.
 
 | Color | In the bar | In the hover card |
 | --- | --- | --- |
 | `ok` (green) | Not used | On pace, or at least 5 points under it |
-| `warn` (yellow or orange, by theme) | A limit will run out before its reset, is at least 5 points over pace, or has no pace yet and is 90% used | The same; 90% used in **All accounts** |
+| `warn` (yellow or orange, by theme) | A limit will run out before its reset, is at least 5 points over pace, or has no pace yet and is 90% used | The same; 90% used in **Accounts** |
 | `error` (red) | A limit is used up | The same |
 | Grey | The pane is not focused and nothing is wrong, or there is no usage to show | The limit is unused |
 
@@ -71,7 +85,7 @@ Apply a change with `tern plugin reload omp-usage`.
 ## What it reads
 
 - `omp usage --json` on the usage host
-- The newest omp session files in `~/.omp/agent/sessions`, to match a pane to its session
+- The omp session file Tern reports for a pane, or, if it reports none, the newest files in `~/.omp/agent/sessions`, matched by title and folder
 - With `gateway_prefix` set, the usage host's omp logs in `~/.omp/logs`
 - The account name in the login files of Claude Code (`~/.claude.json`), Codex (`~/.codex/auth.json`), Copilot (`~/.copilot/config.json`) and Antigravity (`~/.gemini/antigravity-cli/antigravity-oauth-token`), for panes running them. Some of these files also hold login tokens. The plugin does not use, store or send the tokens.
 

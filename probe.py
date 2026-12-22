@@ -1,7 +1,8 @@
 """Usage of the accounts serving some agent panes, as one JSON object on stdout.
 
-stdin of `probe.py show`: [{"pane", "title", "cwd", "program", "model", "host"}],
-host "" for this machine, else {"name", "address"} as Tern lists it. Each pane's
+stdin of `probe.py show`: [{"pane", "title", "cwd", "program", "model", "host", "session"}],
+host "" for this machine, else {"name", "address"} as Tern lists it, and "session"
+omp's session file if Tern knows it. Each pane's
 session or login is read on the host it runs on; all usage comes from `omp usage`
 on the usage host (this machine by default). The same file runs on other hosts,
 sent over ssh.
@@ -120,7 +121,9 @@ def program_name(program):
 
 def read_sessions(panes):
     """What each pane that ran on this machine is using, by pane id."""
-    index = list(session_index()) if any(program_name(p["program"]) not in CLIS for p in panes) else []
+    index = []
+    if any(program_name(p["program"]) not in CLIS and not p.get("session") for p in panes):
+        index = list(session_index())
     found = {}
     for pane in panes:
         prog = program_name(pane["program"])
@@ -135,6 +138,13 @@ def read_sessions(panes):
                 "cli": prog,
                 "login": login(),
             }
+            continue
+        if pane.get("session"):
+            # omp names the file before it writes it.
+            paths = [pane["session"]] if os.path.isfile(pane["session"]) else []
+            session = read_session(paths, pane["model"], "omp")
+            if session:
+                found[str(pane["pane"])] = session
             continue
         titled = [(cwd, path) for title, cwd, path in index if title == pane["title"]]
         paths = [path for cwd, path in titled if same_folder(cwd, pane["cwd"])]
@@ -163,29 +173,20 @@ def read_session(paths, shown, program=""):
     current = shown.split(" ")[0].split("/", 1) if has_slash else None
     replies, source = [], None
     for path in paths:
-        all_replies = [
-            row["message"]
-            for row in tail_json(path, b'"assistant"')
-            if row.get("type") == "message" and row["message"].get("role") == "assistant"
-        ]
-        if all_replies and not current:
-            current = [all_replies[-1]["provider"], all_replies[-1]["model"]]
-        matched = [m for m in all_replies if [m["provider"], m["model"]] == current] if current else []
+        all_replies, latest = [], None
+        for row in tail_json(path, b'"model'):
+            if row.get("type") == "message" and row["message"].get("role") == "assistant":
+                all_replies.append(row["message"])
+                latest = [row["message"]["provider"], row["message"]["model"]]
+            elif row.get("type") == "model_change" and "/" in (row.get("model") or ""):
+                latest = row["model"].split("/", 1)
+        found = current is None and latest is not None
+        current = current or latest
+        matched = [m for m in all_replies if [m["provider"], m["model"]] == current]
         if matched:
-            replies = matched
-            source = path
+            replies, source = matched, path
+        if matched or found:
             break
-    if not current:
-        for path in paths:
-            changes = [
-                row.get("model")
-                for row in tail_json(path, b'"model_change"')
-                if row.get("type") == "model_change" and isinstance(row.get("model"), str) and "/" in row["model"]
-            ]
-            if changes:
-                current = changes[-1].split("/", 1)
-                source = path
-                break
     if not current:
         return None
     provider, model = current
@@ -273,16 +274,16 @@ def pace_of(used, window, at):
     }
 
 
-def limits_for(report, model):
-    """The report's limits that apply to `model`, shortest window first."""
+def limits_for(report, model, others=False):
+    """The report's limits that apply to `model`, or only the `others`; shortest window first."""
     limits = []
     labels = [limit["label"] for limit in report["limits"]]
     for limit in report["limits"]:
         # Only Anthropic's tiers name a model family; elsewhere a tier is the plan.
         tier = limit["scope"].get("tier") if report["provider"] == "anthropic" else None
         used = limit["amount"].get("usedFraction")
-        if used is None or (tier and tier not in model.lower()):
-            continue  # another model's allowance
+        if used is None or bool(tier and tier not in model.lower()) != others:
+            continue
         window = limit.get("window") or {}
         pace = limit.get("pace") or pace_of(used, window, report["fetchedAt"])
         short = window.get("id") or limit["label"]
@@ -302,6 +303,37 @@ def limits_for(report, model):
         })
     limits.sort(key=lambda limit: limit["durationMs"])
     return limits
+
+
+def reset_kind(clears):
+    """"Full" for a reset of the shared weekly limit, else what it is for, such as "Fable"."""
+    names = [name.split(":")[1:] for name in clears or []]
+    if ["7d"] in names:
+        return "Full"
+    families = [parts[1].capitalize() for parts in names if len(parts) == 2 and parts[0] != "reset"]
+    return " and ".join(families) or ", ".join(parts[0] for parts in names if len(parts) == 1)
+
+
+def resets_of(report):
+    """The account's saved resets: usable ones first, then by expiry. Alike ones are counted together."""
+    groups, credential = {}, report["metadata"].get("credentialId")
+    for credit in (report.get("resetCredits") or {}).get("credits") or []:
+        # Codex gives a status where Claude says whether a reset is usable.
+        status = credit.get("status", "available")
+        count = credit.get("remainingCount", 1)
+        if status != "available" and "usable" not in credit or not count or not credential or not credit.get("id"):
+            continue
+        expires = credit.get("expiresAt")
+        reset = {
+            # What `omp usage reset` takes to spend exactly this one.
+            "target": f"{report['provider']}/{credential}:{credit['id']}",
+            "kind": reset_kind(credit.get("clears")),
+            "usable": credit.get("usable", True),
+            "expiresAt": expires and datetime.datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() * 1000,
+            "count": 0,
+        }
+        groups.setdefault((reset["kind"], reset["usable"], expires), reset)["count"] += count
+    return sorted(groups.values(), key=lambda reset: (not reset["usable"], reset["expiresAt"] or float("inf")))
 
 
 def account_name(report):
@@ -329,7 +361,14 @@ def usage_of(session, reports, served):
         "model": model,
         "limits": [],
         "accounts": [
-            {"name": account_name(r), "current": r is report, "limits": limits_for(r, model)} for r in reports
+            {
+                "name": account_name(r),
+                "current": r is report,
+                "limits": limits_for(r, model),
+                "credential": f"{provider}/{r['metadata'].get('credentialId')}",
+                "resets": resets_of(r),
+            }
+            for r in reports
         ],
     }
     if report:
@@ -338,8 +377,8 @@ def usage_of(session, reports, served):
             inferred=inferred,
             plan=report["metadata"].get("subscriptionPlan"),
             fetchedAt=report["fetchedAt"],
-            resets=(report.get("resetCredits") or {}).get("redeemableCount"),
             limits=limits_for(report, model),
+            otherLimits=limits_for(report, model, others=True),
         )
     elif session.get("login"):
         out.update(account=session["login"], note="not signed in to omp on the usage host")
@@ -370,6 +409,20 @@ def usage(request):
     reports = json.loads(run.stdout)["reports"]
     served = gateway_requests() if any(s["gateway"] and not s.get("recorded") for s in sessions.values()) else []
     return {pane: usage_of(session, reports, served) for pane, session in sessions.items()}
+
+
+def spend(target):
+    """Runs on the usage host: spends one saved reset. omp itself refuses a second one in a row."""
+    try:
+        run = subprocess.run(
+            [omp_path(), "usage", "reset", target],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=75, creationflags=NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit("omp did not answer. Check `omp usage reset` before trying again.")
+    if run.returncode:
+        sys.exit(run.stderr.strip()[-150:])
+    return run.stdout.strip()
 
 
 def ssh(host, verb, request):
@@ -423,14 +476,18 @@ def show(panes):
 
 
 verb = sys.argv[1]
-if verb == "show":
-    try:
-        CONFIG.update(read_json(os.path.join(os.environ["TERN_PLUGIN_DATA"], "config.json")))
-        result = show(json.load(sys.stdin))
-    except RuntimeError as error:
-        sys.exit(str(error))
-else:
+if "PAYLOAD" in globals():
     payload = json.loads(base64.b64decode(globals()["PAYLOAD"]))
     CONFIG.update(payload["config"])
-    result = usage(payload["request"]) if verb == "usage" else read_sessions(payload["request"])
+    result = {"usage": usage, "sessions": read_sessions, "spend": spend}[verb](payload["request"])
+else:
+    try:
+        CONFIG.update(read_json(os.path.join(os.environ["TERN_PLUGIN_DATA"], "config.json")))
+        request = json.load(sys.stdin)
+        if verb == "show":
+            result = show(request)
+        else:
+            result = ssh(CONFIG["usage_host"], verb, request) if CONFIG["usage_host"] else spend(request)
+    except RuntimeError as error:
+        sys.exit(str(error))
 print(json.dumps(result))
