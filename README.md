@@ -14,7 +14,7 @@ It covers omp, Claude Code, Codex, Copilot and Antigravity panes, up to four in 
 ## Requirements
 
 - [omp](https://github.com/can1357/oh-my-pi), signed in to the accounts you want limits for
-- `python3` on this machine, and on every remote host whose panes you want covered
+- Python 3 on this machine (on Windows, `py` or `python`), and `python3` on every remote host whose panes you want covered
 - ssh access without a password prompt to those hosts
 
 ## Install
@@ -27,7 +27,7 @@ Then run **Edit widgets…** from the palette and add **Agent usage**. Add **Age
 
 ## Settings
 
-None are needed when omp runs on this machine. Otherwise, create `config.json` in the plugin's data folder, `plugin-data/omp-usage` in Tern's state folder (on macOS `~/Library/Application Support/Tern/plugin-data/omp-usage`):
+None are needed when omp runs on this machine. Otherwise, create `config.json` in the plugin's data folder, `plugin-data/omp-usage` in Tern's state folder (on macOS `~/Library/Application Support/Tern/plugin-data/omp-usage`, on Windows `%LOCALAPPDATA%\Tern\plugin-data\omp-usage`):
 
 ```json
 {

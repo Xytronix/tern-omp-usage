@@ -45,6 +45,8 @@ local tabs: { [string]: string } = {} -- the card tab each widget shows
 local running = false
 local placed = "" -- the installed placement sheet
 local measuring = false
+-- On Windows `python3` is often only the Microsoft Store's placeholder.
+local PYTHONS = if tern.runtime.os == "windows" then { { "py", "-3" }, { "python" } } else { { "python3" } }
 local shown = "" -- the panes, titles and focus last drawn
 local free = { room = 0, left = 100, right = 200 } -- px: left of the bar, then its covered ends
 
@@ -118,14 +120,35 @@ local function shown_panes(cx): ({ Pane }, { [number]: Column }, number?)
 	return panes, columns, focus
 end
 
+-- Where this user's session daemon listens, as Tern itself looks for it.
+local function daemon_socket(): string?
+	local set = tern.getenv("TERN_DAEMON_SOCKET")
+	if set and set ~= "" then
+		return set
+	elseif tern.runtime.os == "windows" then
+		local user = tern.getenv("USERNAME")
+		return user and "\\\\.\\pipe\\tern-" .. user
+	elseif tern.runtime.os == "macos" then
+		local base = tern.plugin.data:match("^(.*)/plugin%-data/")
+		return base and base .. "/daemon.sock"
+	end
+	local runtime, config, home = tern.getenv("XDG_RUNTIME_DIR"), tern.getenv("XDG_CONFIG_HOME"), tern.getenv("HOME")
+	if runtime and runtime ~= "" then
+		return runtime .. "/tern/daemon.sock"
+	elseif config and config ~= "" then
+		return config .. "/tern/daemon.sock"
+	end
+	return home and home .. "/.config/tern/daemon.sock"
+end
+
 -- The widest stretch of the bar no other widget covers, as insets from its ends.
 local function measure(cx, done: () -> ())
-	if measuring then
+	local socket = daemon_socket()
+	if measuring or socket == nil then
 		return
 	end
 	measuring = true
-	local base = tern.plugin.data:match("^(.*)/plugin%-data/")
-	local env = { TERN_PANE = string.format("%d", cx.session:focused() or 0), TERN_PANE_SOCKET = base .. "/daemon.sock" }
+	local env = { TERN_PANE = string.format("%d", cx.session:focused() or 0), TERN_PANE_SOCKET = socket }
 	local query = '#widgetbar, #widgetbar .wg:not([data-plugin="omp-usage"]):not([data-widget="spacer"])'
 	local started = pcall(tern.process.run, { "tern", "ctl", "tree", query }, { timeout_ms = 5000, env = env }, function(result)
 		measuring = false
@@ -236,9 +259,9 @@ local function poll(cx, max_age: number)
 	end
 
 	running = true
-	local argv = { "python3", tern.plugin.dir .. "/probe.py", "show" }
-	local opts = { stdin = tern.json.encode(panes), timeout_ms = 60000 }
-	local started, why = pcall(tern.process.run, argv, opts, function(result, cx2)
+	-- Without UTF-8 mode, Python on Windows reads pipes in the system's code page.
+	local opts = { stdin = tern.json.encode(panes), timeout_ms = 60000, env = { PYTHONUTF8 = "1" } }
+	local function finished(result, cx2)
 		running = false
 		local ok, usages = pcall(tern.json.decode, result.stdout)
 		local failure: string? = nil
@@ -263,11 +286,21 @@ local function poll(cx, max_age: number)
 		if cx2 then
 			poll(cx2, REFRESH_MS) -- the shown panes may have changed meanwhile
 		end
-	end)
+	end
+	local started, why = false, nil
+	for _, python in PYTHONS do
+		local argv = table.clone(python)
+		table.insert(argv, tern.plugin.dir .. "/probe.py")
+		table.insert(argv, "show")
+		started, why = pcall(tern.process.run, argv, opts, finished)
+		if started then
+			break
+		end
+	end
 	if not started then
 		running = false
 		for _, pane in panes do
-			entries[pane.pane] = { title = pane.title, at = tern.now(), error = "can't run python3: " .. tostring(why) }
+			entries[pane.pane] = { title = pane.title, at = tern.now(), error = "can't run Python 3: " .. tostring(why) }
 		end
 		tern.chrome.refresh()
 	end

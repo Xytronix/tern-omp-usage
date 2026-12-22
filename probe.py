@@ -100,6 +100,11 @@ CLIS = {
 }
 
 
+def same_folder(a, b):
+    """Whether two paths name one folder; Windows mixes slashes and case."""
+    return os.path.normcase(a or "") == os.path.normcase(b or "")
+
+
 def read_sessions(panes):
     """What each pane that ran on this machine is using, by pane id."""
     index = list(session_index()) if any(p["program"] not in CLIS for p in panes) else []
@@ -118,7 +123,7 @@ def read_sessions(panes):
             }
             continue
         titled = [(cwd, path) for title, cwd, path in index if title == pane["title"]]
-        paths = [path for cwd, path in titled if cwd == pane["cwd"]]
+        paths = [path for cwd, path in titled if same_folder(cwd, pane["cwd"])]
         if not paths and pane["title"] != UNTITLED:
             paths = [path for _, path in titled]
         session = read_session(paths[:SAME_TITLE_READ], pane["model"])
@@ -315,6 +320,8 @@ def omp_path():
     """omp on PATH, else where it installs itself: ssh and app PATHs are short."""
     places = [os.environ.get("PATH", os.defpath)]
     places += [os.path.expanduser(p) for p in ("~/.local/bin", "~/.bun/bin", "/opt/homebrew/bin", "/usr/local/bin")]
+    if "LOCALAPPDATA" in os.environ:
+        places.append(os.path.join(os.environ["LOCALAPPDATA"], "omp"))
     return shutil.which("omp", path=os.pathsep.join(places)) or sys.exit("omp is not installed on the usage host")
 
 
@@ -342,10 +349,10 @@ def ssh(host, verb, request):
         code = f"PAYLOAD = {payload!r}\n{source.read()}"
     run = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, "python3", "-", verb],
-        input=code, capture_output=True, text=True,
+        input=code.encode(), capture_output=True,
     )
     if run.returncode:
-        raise RuntimeError(f"{host}: {run.stderr.strip()[-150:]}")
+        raise RuntimeError(f"{host}: {run.stderr.decode(errors='replace').strip()[-150:]}")
     return json.loads(run.stdout)
 
 
